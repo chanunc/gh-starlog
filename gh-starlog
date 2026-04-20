@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+gh starlog — list your starred repos ordered by star date
+
+Usage:
+  gh starlog [options]
+
+Options:
+  -n, --limit N   Show only the first N rows (default 10; max 100 without --all)
+      --asc       Oldest first (default: newest first)
+      --all       Fetch every starred repo (paginates; overrides --limit)
+      --json      Emit raw JSON records instead of a table
+  -h, --help      Show this help
+EOF
+}
+
+limit=10
+direction=DESC
+fetch_all=0
+as_json=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--limit) limit="$2"; shift 2 ;;
+    --asc)      direction=ASC; shift ;;
+    --all)      fetch_all=1; shift ;;
+    --json)     as_json=1; shift ;;
+    -h|--help)  usage; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if (( fetch_all )); then
+  page_size=100
+  paginate=--paginate
+else
+  if (( limit > 100 )); then
+    echo "note: --limit >100 is capped at 100; use --all for every star" >&2
+    limit=100
+  fi
+  page_size="$limit"
+  paginate=
+fi
+
+query='query($endCursor: String) {
+  viewer {
+    starredRepositories(first: '"$page_size"', after: $endCursor,
+        orderBy: {field: STARRED_AT, direction: '"$direction"'}) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        starredAt
+        node { ... on Repository { nameWithOwner description url } }
+      }
+    }
+  }
+}'
+
+records=$(gh api graphql $paginate -f query="$query" \
+  --jq '.data.viewer.starredRepositories.edges[]
+        | {starredAt, nameWithOwner: .node.nameWithOwner,
+           description: (.node.description // ""), url: .node.url}')
+
+if (( ! fetch_all )); then
+  records=$(printf '%s\n' "$records" | head -n "$limit" || true)
+fi
+
+if (( as_json )); then
+  printf '%s\n' "$records" | jq -s '.'
+  exit 0
+fi
+
+{
+  printf 'STARRED AT\tREPO\tDESCRIPTION\n'
+  printf '%s\n' "$records" | jq -r '
+    (.starredAt | sub("T"; " ") | sub("Z"; " UTC") | .[0:20])
+    + "\t" + .nameWithOwner
+    + "\t" + (.description | .[0:60])'
+} | column -t -s $'\t'
