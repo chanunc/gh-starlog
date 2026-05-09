@@ -3,24 +3,43 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-gh starlog — list your starred repos ordered by star date
+gh starlog — list your starred repos and star lists
 
 Usage:
-  gh starlog [options]
+  gh starlog [options]                  list starred repos (default: by star date)
+  gh starlog lists [--json]             list your star lists (collections)
+  gh starlog list <slug|name> [options] list repos in a star list
 
-Options:
-  -n, --limit N   Show only the first N rows (default 10; max 100 without --all)
-      --asc       Oldest first (default: newest first)
-      --all       Fetch every starred repo (paginates; overrides --limit)
-      --json      Emit raw JSON records instead of a table
-  -h, --help      Show this help
+Options (default and `list <slug|name>` commands):
+  -n, --limit N         Show only the first N rows (default 10; max 100 without --all)
+      --asc             Oldest first (default: newest first)
+      --all             Fetch every row (paginates; overrides --limit)
+      --json            Emit raw JSON records instead of a table
+      --sort FIELD      Default cmd, `list`: starred | pushed | updated
+                        `lists`:            name | updated | added
+                        Default: starred / pushed (list) / name (lists)
+  -h, --help            Show this help
 EOF
 }
+
+sub="default"
+ident=""
+case "${1:-}" in
+  lists) sub="lists"; shift ;;
+  list)  sub="list"; shift
+         ident="${1:-}"
+         if [[ -z $ident ]]; then
+           echo "missing slug or name — see: gh starlog lists" >&2; exit 2
+         fi
+         shift ;;
+  -h|--help) usage; exit 0 ;;
+esac
 
 limit=10
 direction=DESC
 fetch_all=0
 as_json=0
+sort_field=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,54 +47,229 @@ while [[ $# -gt 0 ]]; do
     --asc)      direction=ASC; shift ;;
     --all)      fetch_all=1; shift ;;
     --json)     as_json=1; shift ;;
+    --sort)     sort_field="$2"; shift 2 ;;
+    --sort=*)   sort_field="${1#--sort=}"; shift ;;
     -h|--help)  usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-if (( fetch_all )); then
-  page_size=100
-  paginate=--paginate
-else
-  if (( limit > 100 )); then
-    echo "note: --limit >100 is capped at 100; use --all for every star" >&2
-    limit=100
-  fi
-  page_size="$limit"
-  paginate=
+if [[ -z $sort_field ]]; then
+  case "$sub" in
+    list)    sort_field="pushed" ;;
+    lists)   sort_field="name" ;;
+    *)       sort_field="starred" ;;
+  esac
 fi
 
-query='query($endCursor: String) {
-  viewer {
-    starredRepositories(first: '"$page_size"', after: $endCursor,
-        orderBy: {field: STARRED_AT, direction: '"$direction"'}) {
-      pageInfo { hasNextPage endCursor }
-      edges {
-        starredAt
-        node { ... on Repository { nameWithOwner description url } }
+case "$sub" in
+  lists)
+    case "$sort_field" in
+      name|updated|added) ;;
+      *) echo "for 'lists', --sort must be one of: name, updated, added" >&2; exit 2 ;;
+    esac ;;
+  *)
+    case "$sort_field" in
+      starred|pushed|updated) ;;
+      *) echo "--sort must be one of: starred, pushed, updated" >&2; exit 2 ;;
+    esac ;;
+esac
+
+format_default_table() {
+  {
+    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\n'
+    jq -r '
+      def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
+      [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
+        .nameWithOwner, ((.description // "") | .[0:60]) ]
+      | @tsv'
+  } | column -t -s $'\t'
+}
+
+format_list_table() {
+  {
+    printf 'PUSHED\tUPDATED\tREPO\tDESCRIPTION\n'
+    jq -r '
+      def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
+      [ fmt(.pushedAt), fmt(.updatedAt),
+        .nameWithOwner, ((.description // "") | .[0:60]) ]
+      | @tsv'
+  } | column -t -s $'\t'
+}
+
+apply_limit_and_emit() {
+  local records="$1"
+  if (( ! fetch_all )); then
+    records=$(printf '%s\n' "$records" | head -n "$limit" || true)
+  fi
+  if (( as_json )); then
+    printf '%s\n' "$records" | jq -s '.'
+    return
+  fi
+  case "$sub" in
+    default) printf '%s\n' "$records" | format_default_table ;;
+    list)    printf '%s\n' "$records" | format_list_table ;;
+  esac
+}
+
+sort_records() {
+  local records="$1" key="$2"
+  if [[ $key == "starred" ]]; then
+    printf '%s\n' "$records"
+    return
+  fi
+  local jq_key="${key}At"
+  printf '%s\n' "$records" | jq -sc --arg k "$jq_key" --arg dir "$direction" '
+    sort_by(.[$k] // "") | (if $dir == "DESC" then reverse else . end) | .[]'
+}
+
+cmd_lists() {
+  local records sort_expr
+  records=$(gh api graphql -f query='{
+    viewer {
+      lists(first: 100) {
+        nodes { name slug description isPrivate items { totalCount } lastAddedAt updatedAt }
       }
     }
-  }
-}'
+  }' --jq '.data.viewer.lists.nodes[]
+           | {slug, name, count: .items.totalCount,
+              description: (.description // ""),
+              isPrivate, lastAddedAt, updatedAt}')
 
-records=$(gh api graphql $paginate -f query="$query" \
-  --jq '.data.viewer.starredRepositories.edges[]
-        | {starredAt, nameWithOwner: .node.nameWithOwner,
-           description: (.node.description // ""), url: .node.url}')
+  # Per-field default direction: name → ASC (a→z); dates → DESC (newest first).
+  # `--asc` (which flips global $direction to ASC) requests ascending explicitly.
+  local effective_dir
+  if [[ $direction == "ASC" ]]; then
+    effective_dir=ASC
+  else
+    case "$sort_field" in
+      name) effective_dir=ASC ;;
+      *)    effective_dir=DESC ;;
+    esac
+  fi
 
-if (( ! fetch_all )); then
-  records=$(printf '%s\n' "$records" | head -n "$limit" || true)
-fi
+  case "$sort_field" in
+    name)    sort_expr='sort_by(.name | ascii_downcase)' ;;
+    updated) sort_expr='sort_by(.updatedAt // "")' ;;
+    added)   sort_expr='sort_by(.lastAddedAt // "")' ;;
+  esac
+  local dir_expr='.'
+  [[ $effective_dir == "DESC" ]] && dir_expr='reverse'
+  records=$(printf '%s\n' "$records" | jq -sc "[ .[] ] | $sort_expr | $dir_expr | .[]")
 
-if (( as_json )); then
-  printf '%s\n' "$records" | jq -s '.'
-  exit 0
-fi
+  if (( as_json )); then
+    printf '%s\n' "$records" | jq -s '.'
+    return
+  fi
+  {
+    case "$sort_field" in
+      name)
+        printf 'SLUG\tCOUNT\tNAME\tDESCRIPTION\n'
+        printf '%s\n' "$records" | jq -r '
+          [.slug, (.count | tostring), .name, (.description | .[0:60])] | @tsv' ;;
+      updated|added)
+        local date_key date_label
+        if [[ $sort_field == "updated" ]]; then date_key=".updatedAt"; date_label="UPDATED"
+        else date_key=".lastAddedAt"; date_label="LAST ADDED"; fi
+        printf '%s\tSLUG\tCOUNT\tNAME\n' "$date_label"
+        printf '%s\n' "$records" | jq -r --arg k "$sort_field" '
+          def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
+          [ fmt(if $k == "updated" then .updatedAt else .lastAddedAt end),
+            .slug, (.count | tostring), .name ] | @tsv' ;;
+    esac
+  } | column -t -s $'\t'
+}
 
-{
-  printf 'STARRED AT\tREPO\tDESCRIPTION\n'
-  printf '%s\n' "$records" | jq -r '
-    (.starredAt | sub("T"; " ") | sub("Z"; " UTC") | .[0:20])
-    + "\t" + .nameWithOwner
-    + "\t" + (.description | .[0:60])'
-} | column -t -s $'\t'
+cmd_list() {
+  local all_lists matches count list_id records
+  all_lists=$(gh api graphql -f query='{
+    viewer { lists(first: 100) { nodes { id slug name } } }
+  }' --jq '.data.viewer.lists.nodes')
+
+  matches=$(printf '%s' "$all_lists" | jq --arg q "$ident" '
+    [ .[] | select(.slug == $q) ] as $by_slug
+    | if ($by_slug | length) > 0 then $by_slug
+      else [ .[] | select((.name | ascii_downcase) == ($q | ascii_downcase)) ]
+      end')
+
+  count=$(printf '%s' "$matches" | jq 'length')
+  case "$count" in
+    0) echo "no list matching: $ident" >&2; exit 1 ;;
+    1) list_id=$(printf '%s' "$matches" | jq -r '.[0].id') ;;
+    *) echo "name '$ident' matches multiple lists; use a slug:" >&2
+       printf '%s' "$matches" | jq -r '.[] | "  " + .slug + "  (" + .name + ")"' >&2
+       exit 1 ;;
+  esac
+
+  records=$(gh api graphql --paginate -f id="$list_id" -f query='
+    query($id: ID!, $endCursor: String) {
+      node(id: $id) {
+        ... on UserList {
+          items(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on Repository {
+                nameWithOwner description url pushedAt updatedAt
+              }
+            }
+          }
+        }
+      }
+    }' --jq '.data.node.items.nodes[]
+             | select(.__typename == "Repository")
+             | {nameWithOwner, description: (.description // ""),
+                url, pushedAt, updatedAt}')
+
+  records=$(sort_records "$records" "$sort_field")
+  apply_limit_and_emit "$records"
+}
+
+cmd_default() {
+  local page_size paginate query records
+
+  if (( fetch_all )); then
+    page_size=100
+    paginate=--paginate
+  else
+    if (( limit > 100 )); then
+      echo "note: --limit >100 is capped at 100; use --all for every star" >&2
+      limit=100
+    fi
+    if [[ $sort_field != "starred" && $limit -lt 100 ]]; then
+      echo "note: --sort=$sort_field re-sorts the most-recently-starred 100; use --all for the full set" >&2
+      page_size=100
+    else
+      page_size="$limit"
+    fi
+    paginate=
+  fi
+
+  query='query($endCursor: String) {
+    viewer {
+      starredRepositories(first: '"$page_size"', after: $endCursor,
+          orderBy: {field: STARRED_AT, direction: '"$direction"'}) {
+        pageInfo { hasNextPage endCursor }
+        edges {
+          starredAt
+          node { ... on Repository { nameWithOwner description url pushedAt updatedAt } }
+        }
+      }
+    }
+  }'
+
+  records=$(gh api graphql $paginate -f query="$query" \
+    --jq '.data.viewer.starredRepositories.edges[]
+          | {starredAt, nameWithOwner: .node.nameWithOwner,
+             description: (.node.description // ""), url: .node.url,
+             pushedAt: .node.pushedAt, updatedAt: .node.updatedAt}')
+
+  records=$(sort_records "$records" "$sort_field")
+  apply_limit_and_emit "$records"
+}
+
+case "$sub" in
+  lists)   cmd_lists ;;
+  list)    cmd_list ;;
+  default) cmd_default ;;
+esac

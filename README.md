@@ -1,6 +1,6 @@
 # gh-starlog
 
-A [`gh` CLI extension](https://cli.github.com/manual/gh_extension) that lists your starred repos ordered by when you starred them — the view GitHub's web UI doesn't give you.
+A [`gh` CLI extension](https://cli.github.com/manual/gh_extension) for browsing your GitHub stars from the terminal: starred repos by date, your star **lists** (collections), and the repos inside any list — including views the GitHub web UI doesn't give you.
 
 ## Install
 
@@ -13,11 +13,24 @@ gh extension install .
 ## Usage
 
 ```bash
-gh starlog              # 10 newest stars (table)
-gh starlog -n 25        # 25 newest
-gh starlog --asc -n 5   # 5 oldest
-gh starlog --all        # every starred repo
-gh starlog --json -n 5  # JSON for piping into jq
+gh starlog                        # 10 newest stars (table)
+gh starlog -n 25                  # 25 newest
+gh starlog --asc -n 5             # 5 oldest
+gh starlog --all                  # every starred repo
+gh starlog --json -n 5            # JSON for piping into jq
+gh starlog --sort=pushed -n 10    # most-recently-pushed of your last 100 stars
+gh starlog --sort=updated --all   # all stars, sorted by repo last-update
+
+gh starlog lists                  # all your star lists (a→z by name)
+gh starlog lists --sort=updated   # most recently updated list first
+gh starlog lists --sort=added     # most recently had a repo added first
+gh starlog lists --asc            # z→a (or oldest-first with a date sort)
+gh starlog lists --json
+
+gh starlog list dev-game          # repos in the "dev-game" list
+gh starlog list "Dev - Game"      # same — display name also works
+gh starlog list ai-coding -n 5 --sort=updated
+gh starlog list tool-ai --all --json
 ```
 
 ## Options
@@ -26,13 +39,30 @@ gh starlog --json -n 5  # JSON for piping into jq
 |---|---|---|
 | `-n N`, `--limit N` | 10 | Rows to show (max 100 without `--all`) |
 | `--asc` | off | Oldest first |
-| `--all` | off | Fetch every starred repo (paginates) |
+| `--all` | off | Fetch every row (paginates) |
 | `--json` | off | Raw JSON instead of a table |
+| `--sort FIELD` | `starred` (default cmd) / `pushed` (`list`) / `name` (`lists`) | Default cmd & `list`: `starred`, `pushed` (last commit), `updated` (any change). `lists`: `name`, `updated` (list metadata change), `added` (last repo added). |
 | `-h`, `--help` | — | Show help |
+
+## Subcommands
+
+- `gh starlog` — list starred repos, sorted by star date by default.
+- `gh starlog lists` — list your star lists with slug, repo count, name, and description.
+- `gh starlog list <slug|name>` — list repos in a star list. Accepts the slug (e.g. `dev-game`) or display name (e.g. `"Dev - Game"`); name match is case-insensitive. If a name matches multiple lists, the script prints the candidate slugs and exits.
+
+## Notes on `--sort`
+
+The GitHub GraphQL API only orders `starredRepositories` by `STARRED_AT`. `--sort=pushed` and `--sort=updated` re-order client-side. Without `--all`, the script fetches the most-recently-starred 100 then re-sorts that window — useful for "of my recent stars, which are most active?" Pass `--all` to sort the full set.
 
 ## How it works
 
-Single `gh api graphql` call against `viewer.starredRepositories` with `orderBy: {field: STARRED_AT, direction: DESC|ASC}`. Auth is inherited from `gh auth`. No tokens, no config.
+Pure `gh api graphql` calls — no scraping, no extra deps beyond `gh`, `jq`, and `column`.
+
+- Stars: `viewer.starredRepositories` with `orderBy: STARRED_AT`.
+- Lists: `viewer.lists` (a real GraphQL field — despite older docs claiming otherwise).
+- List contents: `node(id: <UserList id>) { ... on UserList { items } }`, paginated.
+
+Auth inherits from `gh auth`. No tokens, no config.
 
 ## Uninstall
 
