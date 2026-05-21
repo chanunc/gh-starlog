@@ -18,6 +18,12 @@ Options (default and `list <slug|name>` commands):
       --sort FIELD      Default cmd, `list`: starred | pushed | updated
                         `lists`:            name | updated | added
                         Default: starred / pushed (list) / name (lists)
+  -q, --search QUERY    Keep only rows whose owner/name or description
+                        match ALL whitespace-separated terms
+                        (case-insensitive substring). Works on the
+                        default cmd, `list <slug|name>`, and `lists`.
+                        Scans your full star set; still shows N rows
+                        unless --all.
   -h, --help            Show this help
 EOF
 }
@@ -40,6 +46,7 @@ direction=DESC
 fetch_all=0
 as_json=0
 sort_field=""
+search_query=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --json)     as_json=1; shift ;;
     --sort)     sort_field="$2"; shift 2 ;;
     --sort=*)   sort_field="${1#--sort=}"; shift ;;
+    -q|--search) search_query="$2"; shift 2 ;;
+    --search=*)  search_query="${1#--search=}"; shift ;;
     -h|--help)  usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -98,8 +107,14 @@ format_list_table() {
 }
 
 apply_limit_and_emit() {
-  local records="$1"
+  local records="$1" total
   if (( ! fetch_all )); then
+    if [[ -n $search_query ]]; then
+      total=$(printf '%s\n' "$records" | grep -c . || true)
+      if (( total > limit )) && (( ! as_json )); then
+        echo "note: showing first $limit of $total matches; use --all for all" >&2
+      fi
+    fi
     records=$(printf '%s\n' "$records" | head -n "$limit" || true)
   fi
   if (( as_json )); then
@@ -110,6 +125,26 @@ apply_limit_and_emit() {
     default) printf '%s\n' "$records" | format_default_table ;;
     list)    printf '%s\n' "$records" | format_list_table ;;
   esac
+}
+
+filter_records() {
+  local records="$1" query="$2" out
+  if [[ -z $query ]]; then
+    printf '%s\n' "$records"
+    return
+  fi
+  # AND over whitespace-split terms; case-insensitive substring over
+  # owner/name + description. Works for both repo records (.nameWithOwner)
+  # and list records (.name).
+  out=$(printf '%s\n' "$records" | jq -c --arg q "$query" '
+    ($q | ascii_downcase | [scan("[^[:space:]]+")]) as $terms
+    | ((.nameWithOwner // .name // "") + " " + (.description // "")
+       | ascii_downcase) as $hay
+    | select(all($terms[]; . as $t | $hay | contains($t)))' || true)
+  if [[ -z $out ]]; then
+    echo "note: no matches for \"$query\"" >&2
+  fi
+  printf '%s\n' "$out"
 }
 
 sort_records() {
@@ -135,6 +170,8 @@ cmd_lists() {
            | {slug, name, count: .items.totalCount,
               description: (.description // ""),
               isPrivate, lastAddedAt, updatedAt}')
+
+  records=$(filter_records "$records" "$search_query")
 
   # Per-field default direction: name → ASC (a→z); dates → DESC (newest first).
   # `--asc` (which flips global $direction to ASC) requests ascending explicitly.
@@ -221,6 +258,7 @@ cmd_list() {
              | {nameWithOwner, description: (.description // ""),
                 url, pushedAt, updatedAt}')
 
+  records=$(filter_records "$records" "$search_query")
   records=$(sort_records "$records" "$sort_field")
   apply_limit_and_emit "$records"
 }
@@ -228,7 +266,7 @@ cmd_list() {
 cmd_default() {
   local page_size paginate query records
 
-  if (( fetch_all )); then
+  if (( fetch_all )) || [[ -n $search_query ]]; then
     page_size=100
     paginate=--paginate
   else
@@ -264,6 +302,7 @@ cmd_default() {
              description: (.node.description // ""), url: .node.url,
              pushedAt: .node.pushedAt, updatedAt: .node.updatedAt}')
 
+  records=$(filter_records "$records" "$search_query")
   records=$(sort_records "$records" "$sort_field")
   apply_limit_and_emit "$records"
 }

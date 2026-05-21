@@ -20,17 +20,21 @@ gh starlog --all                  # every starred repo
 gh starlog --json -n 5            # JSON for piping into jq
 gh starlog --sort=pushed -n 10    # most-recently-pushed of your last 100 stars
 gh starlog --sort=updated --all   # all stars, sorted by repo last-update
+gh starlog --search "cli rust"    # stars whose name/desc match BOTH terms
+gh starlog -q rust --all          # every matching star (not just top N)
 
 gh starlog lists                  # all your star lists (a→z by name)
 gh starlog lists --sort=updated   # most recently updated list first
 gh starlog lists --sort=added     # most recently had a repo added first
 gh starlog lists --asc            # z→a (or oldest-first with a date sort)
 gh starlog lists --json
+gh starlog lists --search dev     # only lists whose name/desc match "dev"
 
 gh starlog list dev-game          # repos in the "dev-game" list
 gh starlog list "Dev - Game"      # same — display name also works
 gh starlog list ai-coding -n 5 --sort=updated
 gh starlog list tool-ai --all --json
+gh starlog list tool-dev -q git   # repos in "tool-dev" matching "git"
 ```
 
 ## Options
@@ -42,6 +46,7 @@ gh starlog list tool-ai --all --json
 | `--all` | off | Fetch every row (paginates) |
 | `--json` | off | Raw JSON instead of a table |
 | `--sort FIELD` | `starred` (default cmd) / `pushed` (`list`) / `name` (`lists`) | Default cmd & `list`: `starred`, `pushed` (last commit), `updated` (any change). `lists`: `name`, `updated` (list metadata change), `added` (last repo added). |
+| `-q`, `--search QUERY` | off | Keep only rows matching **all** whitespace-separated terms (case-insensitive substring) against owner/name + description. Works on every subcommand. |
 | `-h`, `--help` | — | Show help |
 
 ## Subcommands
@@ -53,6 +58,12 @@ gh starlog list tool-ai --all --json
 ## Notes on `--sort`
 
 The GitHub GraphQL API only orders `starredRepositories` by `STARRED_AT`. `--sort=pushed` and `--sort=updated` re-order client-side. Without `--all`, the script fetches the most-recently-starred 100 then re-sorts that window — useful for "of my recent stars, which are most active?" Pass `--all` to sort the full set.
+
+## Notes on `--search`
+
+`-q`/`--search` filters client-side (GitHub's GraphQL has no text search over stars). The query is split on whitespace; a row is kept only if **every** term appears (case-insensitive substring) somewhere in `owner/name` or the **full** description — so the match can be on text the table truncates.
+
+Unlike `--sort`, `--search` always scans your **entire** star set (it auto-paginates), so results are complete regardless of how many you've starred. `-n`/`--limit` still caps how many *matches* are displayed (default 10) and a `note:` reports the total found; pass `--all` to print every match. For `list <slug|name>` the search runs over that list's repos; for `lists` it filters your collections by their name/description.
 
 ## How it works
 
