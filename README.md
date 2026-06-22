@@ -65,9 +65,13 @@ The GitHub GraphQL API only orders `starredRepositories` by `STARRED_AT`. `--sor
 
 Unlike `--sort`, `--search` always scans your **entire** star set (it auto-paginates), so results are complete regardless of how many you've starred. `-n`/`--limit` still caps how many *matches* are displayed (default 10) and a `note:` reports the total found; pass `--all` to print every match. For `list <slug|name>` the search runs over that list's repos; for `lists` it filters your collections by their name/description.
 
+## Clickable repo links
+
+In table output, the `REPO` column (`owner/repo`) is a terminal hyperlink (OSC 8) to the repo's full GitHub URL — click/⌘-click it in a supporting terminal (iTerm2, modern Terminal.app, WezTerm, etc.) to open it. Links are emitted only when output is a TTY; piping or redirecting yields a plain table, and `--json` always includes the raw `url` field.
+
 ## How it works
 
-Pure `gh api graphql` calls — no scraping, no extra deps beyond `gh`, `jq`, and `column`.
+Pure `gh api graphql` calls — no scraping, no extra deps beyond `gh`, `jq`, and `awk`.
 
 - Stars: `viewer.starredRepositories` with `orderBy: STARRED_AT`.
 - Lists: `viewer.lists` (a real GraphQL field — despite older docs claiming otherwise).

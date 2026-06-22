@@ -63,6 +63,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+links_enabled=0
+[[ -t 1 ]] && links_enabled=1
+
 if [[ -z $sort_field ]]; then
   case "$sub" in
     list)    sort_field="pushed" ;;
@@ -84,26 +87,66 @@ case "$sub" in
     esac ;;
 esac
 
+# Render a TSV table with aligned columns. The final TSV field is the repo URL
+# (hidden); the column at index $1 (1-based) has its visible owner/repo text
+# wrapped in an OSC 8 terminal hyperlink pointing at that URL. Padding uses the
+# visible text width so the zero-width escape sequences don't break alignment.
+render_table() {
+  awk -F '\t' -v repocol="$1" -v links="$links_enabled" '
+    function hl(url, text,   esc, st) {
+      esc = sprintf("%c", 27); st = esc "\\"
+      return esc "]8;;" url st text esc "]8;;" st
+    }
+    {
+      n = NR; ncols = NF
+      for (i = 1; i <= NF; i++) {
+        rows[n, i] = $i
+        if (length($i) > w[i]) w[i] = length($i)
+      }
+    }
+    END {
+      lastvis = ncols - 1   # final field is the hidden URL column
+      for (r = 1; r <= n; r++) {
+        out = ""
+        url = rows[r, ncols]
+        for (c = 1; c <= lastvis; c++) {
+          text = rows[r, c]
+          if (links && c == repocol && url != "" && url != "URL")
+            disp = hl(url, text)
+          else
+            disp = text
+          out = out disp
+          if (c < lastvis) {
+            pad = w[c] - length(text)
+            while (pad-- > 0) out = out " "
+            out = out "  "
+          }
+        }
+        print out
+      }
+    }'
+}
+
 format_default_table() {
   {
-    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\n'
+    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
     jq -r '
       def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
       [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
-        .nameWithOwner, ((.description // "") | .[0:60]) ]
+        .nameWithOwner, ((.description // "") | .[0:60]), (.url // "") ]
       | @tsv'
-  } | column -t -s $'\t'
+  } | render_table 4
 }
 
 format_list_table() {
   {
-    printf 'PUSHED\tUPDATED\tREPO\tDESCRIPTION\n'
+    printf 'PUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
     jq -r '
       def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
       [ fmt(.pushedAt), fmt(.updatedAt),
-        .nameWithOwner, ((.description // "") | .[0:60]) ]
+        .nameWithOwner, ((.description // "") | .[0:60]), (.url // "") ]
       | @tsv'
-  } | column -t -s $'\t'
+  } | render_table 3
 }
 
 apply_limit_and_emit() {
