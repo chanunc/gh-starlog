@@ -23,7 +23,8 @@ Options (default and `list <slug|name>` commands):
                         (case-insensitive substring). Works on the
                         default cmd, `list <slug|name>`, and `lists`.
                         Scans your full star set; still shows N rows
-                        unless --all.
+unless --all.
+  -u, --url             Show full GitHub URLs for repos
   -h, --help            Show this help
 EOF
 }
@@ -45,6 +46,7 @@ limit=10
 direction=DESC
 fetch_all=0
 as_json=0
+show_url=0
 sort_field=""
 search_query=""
 
@@ -57,6 +59,8 @@ while [[ $# -gt 0 ]]; do
     --sort)     sort_field="$2"; shift 2 ;;
     --sort=*)   sort_field="${1#--sort=}"; shift ;;
     -q|--search) search_query="$2"; shift 2 ;;
+    --search=*)  search_query="${1#--search=}"; shift ;;
+    -u|--url)    show_url=1; shift ;;
     --search=*)  search_query="${1#--search=}"; shift ;;
     -h|--help)  usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
@@ -85,14 +89,22 @@ case "$sub" in
 esac
 
 format_default_table() {
+  local url_col=""
+  if (( show_url )); then
+    url_col=" .url "
+  fi
   {
-    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\n'
-    jq -r '
-      def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
-      [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
-        .nameWithOwner, ((.description // "") | .[0:60]) ]
-      | @tsv'
-  } | column -t -s $'\t'
+    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION%s\n' "$url_col"
+    jq -r '[.starredAt, .pushedAt, .updatedAt, .nameWithOwner, .description // "", .url // ""] | @tsv' \
+    | while IFS=$'\t' read -r starred pushed updated repo desc url; do
+        repo=$(printf '%s' "$repo" | sed 's/\[/\\[/g; s/\]/\\]/g')
+        if (( show_url )); then
+          printf '\x1b]8;;%s\a%s\e]8;;\a\t%s\t%s\n' "$url" "$repo" "$pushed" "$desc"
+        else
+          printf '%s\t%s\t%s\t%s\t%s\n' "$starred" "$pushed" "$url" "$repo" "$desc"
+        fi
+      done
+  }
 }
 
 format_list_table() {
@@ -118,11 +130,20 @@ apply_limit_and_emit() {
     records=$(printf '%s\n' "$records" | head -n "$limit" || true)
   fi
   if (( as_json )); then
-    printf '%s\n' "$records" | jq -s '.'
+    if (( show_url )); then
+      printf '%s\n' "$records" | jq -sc '.' | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+for r in d:
+  print(json.dumps({**r, 'nameWithOwner': f'<a href=\"{r.get(\"url\")}\">{r['nameWithOwner']}</a>'}))
+"
+    else
+      printf '%s\n' "$records" | jq -s '.'
+    fi
     return
   fi
   case "$sub" in
-    default) printf '%s\n' "$records" | format_default_table ;;
+    default) printf '%s\n' "$records" | format_default_table "$show_url" ;;
     list)    printf '%s\n' "$records" | format_list_table ;;
   esac
 }
