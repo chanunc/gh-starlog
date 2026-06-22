@@ -24,6 +24,8 @@ Options (default and `list <slug|name>` commands):
                         default cmd, `list <slug|name>`, and `lists`.
                         Scans your full star set; still shows N rows
                         unless --all.
+      --full-desc       Show complete descriptions in tables instead of
+                        truncating to 60 characters
   -h, --help            Show this help
 EOF
 }
@@ -47,6 +49,7 @@ fetch_all=0
 as_json=0
 sort_field=""
 search_query=""
+full_desc=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +57,7 @@ while [[ $# -gt 0 ]]; do
     --asc)      direction=ASC; shift ;;
     --all)      fetch_all=1; shift ;;
     --json)     as_json=1; shift ;;
+    --full-desc) full_desc=1; shift ;;
     --sort)     sort_field="$2"; shift 2 ;;
     --sort=*)   sort_field="${1#--sort=}"; shift ;;
     -q|--search) search_query="$2"; shift 2 ;;
@@ -130,10 +134,10 @@ render_table() {
 format_default_table() {
   {
     printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
-    jq -r '
+    jq -r --argjson full "$full_desc" '
       def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
       [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
-        .nameWithOwner, ((.description // "") | .[0:60]), (.url // "") ]
+        .nameWithOwner, ((.description // "") | if $full == 1 then . else .[0:60] end), (.url // "") ]
       | @tsv'
   } | render_table 4
 }
@@ -141,10 +145,10 @@ format_default_table() {
 format_list_table() {
   {
     printf 'PUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
-    jq -r '
+    jq -r --argjson full "$full_desc" '
       def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
       [ fmt(.pushedAt), fmt(.updatedAt),
-        .nameWithOwner, ((.description // "") | .[0:60]), (.url // "") ]
+        .nameWithOwner, ((.description // "") | if $full == 1 then . else .[0:60] end), (.url // "") ]
       | @tsv'
   } | render_table 3
 }
@@ -245,8 +249,9 @@ cmd_lists() {
     case "$sort_field" in
       name)
         printf 'SLUG\tCOUNT\tNAME\tDESCRIPTION\n'
-        printf '%s\n' "$records" | jq -r '
-          [.slug, (.count | tostring), .name, (.description | .[0:60])] | @tsv' ;;
+        printf '%s\n' "$records" | jq -r --argjson full "$full_desc" '
+          [.slug, (.count | tostring), .name,
+           ((.description // "") | if $full == 1 then . else .[0:60] end)] | @tsv' ;;
       updated|added)
         local date_key date_label
         if [[ $sort_field == "updated" ]]; then date_key=".updatedAt"; date_label="UPDATED"

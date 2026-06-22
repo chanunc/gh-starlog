@@ -22,6 +22,7 @@ gh starlog --sort=pushed -n 10    # most-recently-pushed of your last 100 stars
 gh starlog --sort=updated --all   # all stars, sorted by repo last-update
 gh starlog --search "cli rust"    # stars whose name/desc match BOTH terms
 gh starlog -q rust --all          # every matching star (not just top N)
+gh starlog --full-desc            # show complete descriptions in the table
 
 gh starlog lists                  # all your star lists (a→z by name)
 gh starlog lists --sort=updated   # most recently updated list first
@@ -45,6 +46,7 @@ gh starlog list tool-dev -q git   # repos in "tool-dev" matching "git"
 | `--asc` | off | Oldest first |
 | `--all` | off | Fetch every row (paginates) |
 | `--json` | off | Raw JSON instead of a table |
+| `--full-desc` | off | Show complete descriptions in table output instead of truncating them to 60 characters. |
 | `--sort FIELD` | `starred` (default cmd) / `pushed` (`list`) / `name` (`lists`) | Default cmd & `list`: `starred`, `pushed` (last commit), `updated` (any change). `lists`: `name`, `updated` (list metadata change), `added` (last repo added). |
 | `-q`, `--search QUERY` | off | Keep only rows matching **all** whitespace-separated terms (case-insensitive substring) against owner/name + description. Works on every subcommand. |
 | `-h`, `--help` | — | Show help |
