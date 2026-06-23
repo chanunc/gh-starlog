@@ -17,7 +17,7 @@ Options (default and `list <slug|name>` commands):
       --json            Emit raw JSON records instead of a table
       --sort FIELD      Default cmd, `list`: starred | pushed | updated
                         `lists`:            name | updated | added
-                        Default: starred / pushed (list) / name (lists)
+                        Default: starred (default cmd & list) / name (lists)
   -q, --search QUERY    Keep only rows whose owner/name or description
                         match ALL whitespace-separated terms
                         (case-insensitive substring). Works on the
@@ -26,6 +26,10 @@ Options (default and `list <slug|name>` commands):
                         unless --all.
       --full-desc       Show complete descriptions in tables instead of
                         truncating to 60 characters
+      --refresh         Rebuild the cached star-date map used by `list`
+                        (GitHub only exposes your star timestamps on the
+                        full star feed, so `list` joins against it; the map
+                        is cached ~12h). Use after starring something new.
   -h, --help            Show this help
 EOF
 }
@@ -50,6 +54,7 @@ as_json=0
 sort_field=""
 search_query=""
 full_desc=0
+refresh=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --all)      fetch_all=1; shift ;;
     --json)     as_json=1; shift ;;
     --full-desc) full_desc=1; shift ;;
+    --refresh)  refresh=1; shift ;;
     --sort)     sort_field="$2"; shift 2 ;;
     --sort=*)   sort_field="${1#--sort=}"; shift ;;
     -q|--search) search_query="$2"; shift 2 ;;
@@ -72,7 +78,7 @@ links_enabled=0
 
 if [[ -z $sort_field ]]; then
   case "$sub" in
-    list)    sort_field="pushed" ;;
+    list)    sort_field="starred" ;;
     lists)   sort_field="name" ;;
     *)       sort_field="starred" ;;
   esac
@@ -133,9 +139,9 @@ render_table() {
 
 format_default_table() {
   {
-    printf 'STARRED AT\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
+    printf 'STARRED\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
     jq -r --argjson full "$full_desc" '
-      def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
+      def fmt(d): if d == null then "" else (d | .[0:10]) end;
       [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
         .nameWithOwner, ((.description // "") | if $full == 1 then . else .[0:60] end), (.url // "") ]
       | @tsv'
@@ -144,13 +150,13 @@ format_default_table() {
 
 format_list_table() {
   {
-    printf 'PUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
+    printf 'STARRED\tPUSHED\tUPDATED\tREPO\tDESCRIPTION\tURL\n'
     jq -r --argjson full "$full_desc" '
-      def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
-      [ fmt(.pushedAt), fmt(.updatedAt),
+      def fmt(d): if d == null then "" else (d | .[0:10]) end;
+      [ fmt(.starredAt), fmt(.pushedAt), fmt(.updatedAt),
         .nameWithOwner, ((.description // "") | if $full == 1 then . else .[0:60] end), (.url // "") ]
       | @tsv'
-  } | render_table 3
+  } | render_table 4
 }
 
 apply_limit_and_emit() {
@@ -195,14 +201,82 @@ filter_records() {
 }
 
 sort_records() {
-  local records="$1" key="$2"
-  if [[ $key == "starred" ]]; then
-    printf '%s\n' "$records"
-    return
-  fi
-  local jq_key="${key}At"
+  # Sorts newline-delimited JSON records by the `<field>At` key (starred ->
+  # starredAt, pushed -> pushedAt, ...). For the default cmd the rows already
+  # arrive in STARRED_AT order from the API, so re-sorting is a no-op; for
+  # `list` the rows arrive in list order, so this is what actually orders them.
+  local records="$1" jq_key="${2}At"
   printf '%s\n' "$records" | jq -sc --arg k "$jq_key" --arg dir "$direction" '
     sort_by(.[$k] // "") | (if $dir == "DESC" then reverse else . end) | .[]'
+}
+
+# GitHub exposes a viewer's star *timestamp* only on the full star feed (no
+# per-repo field — confirmed via schema introspection), so a star list has to
+# be joined against every starred repo to show STARRED dates. That feed is
+# large (thousands of repos) and slow to page: GraphQL/REST cursor pagination
+# is strictly serial (~1 min here), while firing all REST pages at once trips
+# GitHub's secondary rate limit and silently drops pages. So we page REST a few
+# at a time, serially retry any page that failed, and verify the count.
+STAR_BATCH=4          # concurrent REST pages — kept low to avoid 403 throttling
+STAR_CACHE_TTL_MIN=720  # reuse the on-disk map for ~12h (see --refresh)
+
+# Print JSON object {"owner/repo": "<starredAt>", ...} for all of the viewer's
+# stars. Writes nothing to stdout but the JSON; progress/warnings go to stderr.
+fetch_star_map() {
+  local total pages tmpdir p tries got
+  total=$(gh api graphql -f query='{ viewer { starredRepositories { totalCount } } }' \
+            --jq '.data.viewer.starredRepositories.totalCount')
+  pages=$(( (total + 99) / 100 )); (( pages < 1 )) && pages=1
+  echo "gh-starlog: fetching star dates for $total repos (cached ${STAR_CACHE_TTL_MIN}m; --refresh to rebuild)…" >&2
+  tmpdir=$(mktemp -d)
+  _star_page() {  # fetch one page -> $tmpdir/p$1 (empty file on failure)
+    gh api -H "Accept: application/vnd.github.star+json" \
+      "/user/starred?per_page=100&page=$1" \
+      --jq '.[] | {k: .repo.full_name, v: .starred_at}' > "$tmpdir/p$1" 2>/dev/null || true
+  }
+  for (( p = 1; p <= pages; p++ )); do
+    _star_page "$p" &
+    (( p % STAR_BATCH == 0 )) && wait
+  done
+  wait
+  # Serially retry pages that came back empty (throttled/failed); serial is
+  # gentle on the rate limiter so it reliably fills the gaps.
+  for tries in 1 2 3; do
+    local missing=0
+    for (( p = 1; p <= pages; p++ )); do
+      [[ -s "$tmpdir/p$p" ]] || { _star_page "$p"; [[ -s "$tmpdir/p$p" ]] || missing=1; }
+    done
+    (( missing )) || break
+  done
+  got=$(cat "$tmpdir"/p* 2>/dev/null | wc -l | tr -d ' ')
+  (( got < total )) && \
+    echo "gh-starlog: warning: got $got of $total star dates; some STARRED cells may be blank" >&2
+  cat "$tmpdir"/p* 2>/dev/null | jq -sc 'reduce .[] as $e ({}; .[$e.k] = $e.v)'
+  rm -rf "$tmpdir"
+}
+
+# Return the star map, served from an on-disk cache unless it is missing,
+# older than the TTL, or --refresh was passed. The map is immutable for
+# already-starred repos, so caching is safe; --refresh picks up new stars.
+star_map_cached() {
+  local dir="${XDG_CACHE_HOME:-$HOME/.cache}/gh-starlog" cache map
+  cache="$dir/starmap.json"
+  if (( ! refresh )) && [[ -f $cache ]] && [[ -z $(find "$cache" -mmin +"$STAR_CACHE_TTL_MIN" -print 2>/dev/null) ]]; then
+    cat "$cache"; return
+  fi
+  map=$(fetch_star_map)
+  mkdir -p "$dir" && printf '%s' "$map" > "$cache.$$.tmp" && mv "$cache.$$.tmp" "$cache" || true
+  printf '%s' "$map"
+}
+
+# Add a `starredAt` field to each record by joining on the viewer's star map.
+# Skips the (expensive) fetch when there are no records to annotate.
+annotate_with_starred() {
+  local records="$1" smap
+  [[ -z $records ]] && { printf '%s\n' "$records"; return; }
+  smap=$(star_map_cached)
+  printf '%s\n' "$records" | jq -c --argjson smap "$smap" '
+    . + {starredAt: ($smap[.nameWithOwner] // null)}'
 }
 
 cmd_lists() {
@@ -258,7 +332,7 @@ cmd_lists() {
         else date_key=".lastAddedAt"; date_label="LAST ADDED"; fi
         printf '%s\tSLUG\tCOUNT\tNAME\n' "$date_label"
         printf '%s\n' "$records" | jq -r --arg k "$sort_field" '
-          def fmt(d): if d == null then "" else (d | sub("T"; " ") | sub("Z"; " UTC") | .[0:20]) end;
+          def fmt(d): if d == null then "" else (d | .[0:10]) end;
           [ fmt(if $k == "updated" then .updatedAt else .lastAddedAt end),
             .slug, (.count | tostring), .name ] | @tsv' ;;
     esac
@@ -307,6 +381,7 @@ cmd_list() {
                 url, pushedAt, updatedAt}')
 
   records=$(filter_records "$records" "$search_query")
+  records=$(annotate_with_starred "$records")
   records=$(sort_records "$records" "$sort_field")
   apply_limit_and_emit "$records"
 }

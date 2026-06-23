@@ -31,11 +31,12 @@ gh starlog lists --asc            # z→a (or oldest-first with a date sort)
 gh starlog lists --json
 gh starlog lists --search dev     # only lists whose name/desc match "dev"
 
-gh starlog list dev-game          # repos in the "dev-game" list
+gh starlog list dev-game          # repos in "dev-game", newest-starred first
 gh starlog list "Dev - Game"      # same — display name also works
 gh starlog list ai-coding -n 5 --sort=updated
 gh starlog list tool-ai --all --json
 gh starlog list tool-dev -q git   # repos in "tool-dev" matching "git"
+gh starlog list dev-game --refresh   # rebuild the star-date cache first
 ```
 
 ## Options
@@ -47,7 +48,8 @@ gh starlog list tool-dev -q git   # repos in "tool-dev" matching "git"
 | `--all` | off | Fetch every row (paginates) |
 | `--json` | off | Raw JSON instead of a table |
 | `--full-desc` | off | Show complete descriptions in table output instead of truncating them to 60 characters. |
-| `--sort FIELD` | `starred` (default cmd) / `pushed` (`list`) / `name` (`lists`) | Default cmd & `list`: `starred`, `pushed` (last commit), `updated` (any change). `lists`: `name`, `updated` (list metadata change), `added` (last repo added). |
+| `--refresh` | off | Rebuild the cached star-date map used by `list` (see [Star dates in `list`](#star-dates-in-list)). |
+| `--sort FIELD` | `starred` (default cmd & `list`) / `name` (`lists`) | Default cmd & `list`: `starred`, `pushed` (last commit), `updated` (any change). `lists`: `name`, `updated` (list metadata change), `added` (last repo added). |
 | `-q`, `--search QUERY` | off | Keep only rows matching **all** whitespace-separated terms (case-insensitive substring) against owner/name + description. Works on every subcommand. |
 | `-h`, `--help` | — | Show help |
 
@@ -55,11 +57,15 @@ gh starlog list tool-dev -q git   # repos in "tool-dev" matching "git"
 
 - `gh starlog` — list starred repos, sorted by star date by default.
 - `gh starlog lists` — list your star lists with slug, repo count, name, and description.
-- `gh starlog list <slug|name>` — list repos in a star list. Accepts the slug (e.g. `dev-game`) or display name (e.g. `"Dev - Game"`); name match is case-insensitive. If a name matches multiple lists, the script prints the candidate slugs and exits.
+- `gh starlog list <slug|name>` — list repos in a star list, with a `STARRED` column and sorted by star date (newest first) by default. Accepts the slug (e.g. `dev-game`) or display name (e.g. `"Dev - Game"`); name match is case-insensitive. If a name matches multiple lists, the script prints the candidate slugs and exits.
 
 ## Notes on `--sort`
 
 The GitHub GraphQL API only orders `starredRepositories` by `STARRED_AT`. `--sort=pushed` and `--sort=updated` re-order client-side. Without `--all`, the script fetches the most-recently-starred 100 then re-sorts that window — useful for "of my recent stars, which are most active?" Pass `--all` to sort the full set.
+
+## Star dates in `list`
+
+`list` shows a `STARRED` column and sorts by it by default. GitHub exposes your star *timestamp* only on the full star feed — there is no per-repo "when did I star this" field — so `list` joins its repos against your entire star set. That set is fetched once and cached at `${XDG_CACHE_HOME:-~/.cache}/gh-starlog/starmap.json` for ~12h, so the first `list` of the session pays a few seconds to build it and the rest are instant. Star dates of already-starred repos never change, so the cache is safe; pass `--refresh` to rebuild it after starring something new (or after switching `gh` accounts).
 
 ## Notes on `--search`
 
@@ -73,11 +79,12 @@ In table output, the `REPO` column (`owner/repo`) is a terminal hyperlink (OSC 8
 
 ## How it works
 
-Pure `gh api graphql` calls — no scraping, no extra deps beyond `gh`, `jq`, and `awk`.
+Mostly `gh api graphql` calls — no scraping, no extra deps beyond `gh`, `jq`, and `awk`.
 
 - Stars: `viewer.starredRepositories` with `orderBy: STARRED_AT`.
 - Lists: `viewer.lists` (a real GraphQL field — despite older docs claiming otherwise).
 - List contents: `node(id: <UserList id>) { ... on UserList { items } }`, paginated.
+- Star dates for `list`: the REST `GET /user/starred` endpoint with the `star+json` media type (the only API that returns `starred_at`). Pages are fetched a few at a time — serial pagination over thousands of stars is slow, and firing every page at once trips GitHub's secondary rate limit — with a serial retry of any throttled page, then cached (see [Star dates in `list`](#star-dates-in-list)).
 
 Auth inherits from `gh auth`. No tokens, no config.
 
